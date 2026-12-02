@@ -1315,11 +1315,11 @@ class RodonavesProvider(RodonavesBrowserMixin, RodonavesDiagnosticsMixin, Provid
             await count_fields.nth(idx).fill(str(quantidade))
             await weight_fields.nth(idx).fill(f"{peso_grupo:g}")
 
-        dimension_toggle = page.get_by_text("Informar", exact=True).first.locator("..").locator("button")
-        await dimension_toggle.click()
-        await page.wait_for_timeout(300)
-
         height_fields = page.locator("label:has-text('Altura (cm)') input")
+        if not await height_fields.first.is_editable():
+            dimension_toggle = page.get_by_text("Informar", exact=True).first.locator("..").locator("button")
+            await dimension_toggle.click()
+            await height_fields.first.wait_for(state="visible", timeout=10000)
         width_fields = page.locator("label:has-text('Largura (cm)') input")
         length_fields = page.locator("label:has-text('Comprimento (cm)') input")
         for idx, cubagem in enumerate(cubagens):

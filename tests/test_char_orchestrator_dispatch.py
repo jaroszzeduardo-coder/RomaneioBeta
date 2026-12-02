@@ -28,6 +28,7 @@ through the public entrypoint; they are preserved by review, not pinned here.
 """
 
 import asyncio
+import time
 import sys
 from pathlib import Path
 
@@ -39,6 +40,23 @@ import cotacao_transportadoras as ct
 from cotacao import deps
 from cotacao import orchestrator as cotacao_orchestrator
 from cotacao.common import QuoteResponse
+
+
+def test_limite_total_devolve_erro_sem_esperar_provider_lento(monkeypatch):
+    class SlowProvider:
+        async def coteir(self, **kwargs):
+            await asyncio.sleep(1)
+
+        async def cleanup(self):
+            pass
+
+    monkeypatch.setattr(cotacao_orchestrator, "_TIMEOUT_TOTAL_COTACAO_S", 0.03)
+    inicio = time.monotonic()
+    _resultados, trd, _reports, _eventos = _drive(monkeypatch, SlowProvider())
+    assert time.monotonic() - inicio < 0.5
+    assert len(trd) == 1
+    assert trd[0].status == "erro"
+    assert "Tempo total" in trd[0].detalhes
 
 
 # --- Smallest valid inputs that pass every validation guard ------------------

@@ -121,6 +121,8 @@ def _kill_orphan_Fretio_chromes() -> None:
 # Prioridade de lentidão: maior = mais lento (baseado em testes reais).
 # Usado para iniciar os mais lentos primeiro e para ordenar resultados.
 # Derivado do registro único (ProviderSpec.slowness_priority em factory.py).
+COOPEX_INDISPONIVEL = True
+
 _PRIORIDADE_LENTIDAO: dict[str, int] = {
     nome.upper(): slowness_priority_for_provider(nome) for nome in KNOWN_CARRIERS
 }
@@ -138,9 +140,9 @@ _TIMEOUT_COTACAO_S: dict[str, int] = {
     # SSW providers: polling até 25s + fallbacks → dar margem para completar internamente
     "COOPEX": 90,
     # WAF do TMS mais o reCAPTCHA do login, que o Chrome conclui sozinho.
-    "EUCATUR": 150,
+    "EUCATUR": 160,
     # O Turnstile da Braspress conclui no Chrome real antes do preenchimento.
-    "BRASPRESS": 300,
+    "BRASPRESS": 150,
 }
 _TIMEOUT_COTACAO_PADRAO_S = 45
 
@@ -344,9 +346,6 @@ class TransportadoraSession:
 
     async def _executar_lazy_prelogin(self, nome: str, provider: Any) -> None:
         nome_normalizado = str(nome).strip().lower()
-        if memory_budget.single_chrome_mode():
-            _log_diag(f"Memória baixa: pré-login de {nome_normalizado.upper()} fica para a cotação")
-            return
         if nome_normalizado not in self._LAZY_PRELOGIN_PROVIDERS:
             return
         pre_login = getattr(provider, "pre_login", None)
@@ -358,7 +357,7 @@ class TransportadoraSession:
         timeout_s = _TIMEOUT_PRELOGIN_S.get(nome_normalizado.upper(), _TIMEOUT_PRELOGIN_PADRAO_S)
         try:
             _log_diag(f"Lazy pre-login {nome_normalizado.upper()}...")
-            resultado = await asyncio.wait_for(asyncio.shield(pre_login()), timeout=timeout_s)
+            resultado = await asyncio.wait_for(pre_login(), timeout=timeout_s)
             if resultado is False:
                 detalhe = str(getattr(provider, "last_error", "") or "").strip()
                 _log_diag(
@@ -428,7 +427,7 @@ class TransportadoraSession:
                 failure_message=f"{contexto}: cleanup {nome} falhou",
             )
 
-    async def inicializar(self, callback=None, login_status_callback=None):
+    async def inicializar(self, callback=None, login_status_callback=None, *, pre_login=True):
         """Cria providers e faz pre-login em todos. callback(msg) para status.
         login_status_callback(nome, status) para status individual ('pending','ok','fail')."""
         async with self._lifecycle_lock:
@@ -458,17 +457,6 @@ class TransportadoraSession:
                 pass
             self._chrome_missing = False
             self._chrome_missing_message = ""
-
-            if memory_budget.single_chrome_mode():
-                _log_diag(
-                    "Memória baixa: pré-login adiado. "
-                    "Cada transportadora abre o Chrome só na própria cotação."
-                )
-                if callback:
-                    callback(memory_budget.LOW_MEMORY_USER_MESSAGE)
-                self._inicializado = True
-                self._iniciar_verificador_ocioso()
-                return
 
             effective_config = dict(self.config) if isinstance(self.config, dict) else {}
             transportadoras_cfg = effective_config.get("transportadoras", {}) if isinstance(effective_config, dict) else {}
@@ -555,7 +543,7 @@ class TransportadoraSession:
                             await self.registrar_provider("alfa", provider)
                             _log_diag(f"ALFA sessão criada com headless={headless_alfa}")
 
-            if provider_factory.is_available("coopex"):
+            if not COOPEX_INDISPONIVEL and provider_factory.is_available("coopex"):
                 cocfg = provider_factory.get_provider_config("coopex")
                 if cocfg.get("habilitado", True):
                     foco_coopex = str(MODO_FOCO_TRANSPORTADORA).strip().lower() == "coopex"
@@ -574,6 +562,11 @@ class TransportadoraSession:
                     if provider is not None:
                         await self.registrar_provider("translovato", provider)
                         _log_diag(f"TRANSLOVATO sessão criada com headless={headless_translovato}")
+
+            if not pre_login:
+                self._inicializado = True
+                await self._provider_sessions.touch_all()
+                return
 
             _pre_login_semaforo = asyncio.Semaphore(2)
             providers_snapshot = await self.listar_providers()
@@ -610,7 +603,7 @@ class TransportadoraSession:
                             if callback:
                                 callback(f"Login: {nome}..." if attempt == 0 else f"Login: {nome} (tentativa {attempt + 1})...")
                             try:
-                                pre_login_result = await asyncio.wait_for(asyncio.shield(prov.pre_login()), timeout=timeout_s)
+                                pre_login_result = await asyncio.wait_for(prov.pre_login(), timeout=timeout_s)
                             except asyncio.TimeoutError:
                                 _log_diag(f"Pre-login {nome} timeout ({timeout_s}s) — login continuará na cotação")
                                 if login_status_callback:
@@ -679,7 +672,6 @@ class TransportadoraSession:
                 callback(f"Login concluído: {ok_count}/{total_providers} transportadoras prontas")
             self._inicializado = True
             await self._provider_sessions.touch_all()
-            self._iniciar_verificador_ocioso()
 
     async def registrar_uso(self, nome: str) -> None:
         """Atualiza timestamp de último uso de um provider."""

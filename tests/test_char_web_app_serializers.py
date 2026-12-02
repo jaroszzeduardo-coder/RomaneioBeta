@@ -450,7 +450,7 @@ def test_char_config_get_defaults_on_missing_config():
     assert cg["empresa"]["nome"] == "MinhaEmpresa"
     assert cg["empresa"]["cep_origem"] == ""
     assert cg["empresa"]["cnpj_pagador"] == ""
-    assert cg["empresa"]["paralelas"] == 3            # default max_paralelo
+    assert cg["empresa"]["paralelas"] == 2            # default max_paralelo
     assert cg["aparencia"]["tema"] == "sistema"       # default ui_tema
     assert cg["aparencia"]["raio"] == "Suave"
     assert cg["aparencia"]["botao"] == "Solido"

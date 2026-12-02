@@ -82,9 +82,9 @@ class ConfigMixin:
             })
 
         try:
-            paralelas = int(fb.get("max_paralelo", 3) or 3)
+            paralelas = max(1, min(2, int(fb.get("max_paralelo", 2) or 2)))
         except (TypeError, ValueError):
-            paralelas = 3
+            paralelas = 2
         return {
             "empresa": {
                 "nome": self._empresa,
@@ -128,9 +128,9 @@ class ConfigMixin:
             rom["cnpj_pagador_padrao"] = str(data.get("cnpj_pagador", "")).strip()
             fb = cfg.setdefault("fretio", {})
             try:
-                fb["max_paralelo"] = max(1, min(7, int(str(data.get("paralelas", "3")).strip() or "3")))
+                fb["max_paralelo"] = max(1, min(2, int(str(data.get("paralelas", "2")).strip() or "2")))
             except (TypeError, ValueError):
-                fb["max_paralelo"] = 3
+                fb["max_paralelo"] = 2
 
         return {"ok": self._config_saved(self._write_config(mut))}
 

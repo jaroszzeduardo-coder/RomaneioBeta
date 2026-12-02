@@ -20,8 +20,8 @@ _CUBAGEM_AUSENTE_MSG = (
 class CoopexProvider(ProviderBase):
     """Provider COOPEX via portal SSW (sistema.ssw.inf.br)."""
 
-    LOGIN_URL = "https://sistema.ssw.inf.br/bin/ssw0422"
-    COTACAO_URL = "https://sistema.ssw.inf.br/bin/ssw1608"
+    LOGIN_URL = "https://tms.ssw.inf.br/bin/ssw0422"
+    COTACAO_URL = "https://tms.ssw.inf.br/bin/ssw1608"
 
     def __init__(
         self,

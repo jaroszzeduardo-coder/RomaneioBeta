@@ -108,6 +108,17 @@ def test_login_sem_captcha_clica_acessar():
     asyncio.run(run())
 
 
+def test_novo_login_nao_herda_envio_do_captcha_anterior():
+    async def run():
+        page = FakePage()
+        provider = _provider(page)
+        provider._captcha_ja_enviado = True
+        assert await provider._login() is True
+        assert page.clicks == ['input[type="submit"][value="Acessar"]']
+
+    asyncio.run(run())
+
+
 def test_login_com_token_automatico_nao_abre_janela():
     async def run():
         page = FakePage()
@@ -208,6 +219,58 @@ def test_turnstile_automatico_clica_quando_o_token_aparece(monkeypatch):
     assert asyncio.run(provider._aguardar_captcha_automatico()) is True
     assert cliques == [9]
     assert provider._janela_captcha_aberta is False
+
+
+def test_turnstile_espera_formulario_antes_de_preencher(monkeypatch):
+    import fretio.providers.braspress_playwright as braspress_mod
+    import fretio.browser.cdp_raw as cdp_raw
+
+    provider = BraspressPlaywrightProvider(cnpj="12345678000190", senha="segredo-local")
+    provider._debug_port = 9
+    chamadas = []
+
+    async def fake_eval(_port, expression, host_hint=""):
+        if "!!(document.querySelector('#inputLogin')" in expression:
+            chamadas.append("formulario")
+            return len(chamadas) >= 3
+        if "var u=document.querySelector('#inputLogin')" in expression:
+            chamadas.append("preenchimento")
+            return True
+        return True
+
+    async def instant(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(braspress_mod.asyncio, "sleep", instant)
+    monkeypatch.setattr(cdp_raw, "cdp_eval", fake_eval)
+    monkeypatch.setattr(cdp_raw, "list_debug_targets", lambda _port: [{
+        "type": "page", "url": "https://www.braspress.com.br/w/cliente/view",
+        "title": "Fretio LOGADO",
+    }])
+    assert asyncio.run(provider._aguardar_captcha_automatico()) is True
+    assert chamadas == ["formulario", "formulario", "formulario", "preenchimento"]
+
+
+def test_abrir_pagina_cotacao_aguarda_formulario():
+    class Page:
+        def __init__(self):
+            self.calls = []
+
+        async def goto(self, url, **kwargs):
+            self.calls.append(("goto", url, kwargs))
+
+        async def wait_for_function(self, expression, **kwargs):
+            self.calls.append(("wait", expression, kwargs))
+
+    page = Page()
+    provider = BraspressPlaywrightProvider(cnpj="12345678000190", senha="segredo-local")
+    asyncio.run(provider._abrir_pagina_cotacao(page))
+    assert page.calls[0] == (
+        "goto", provider.COTACAO_URL, {"wait_until": "commit", "timeout": 60000}
+    )
+    assert "#inputLogin" in page.calls[1][1]
+    assert "#btnCalcular" in page.calls[1][1]
+    assert page.calls[1][2] == {"timeout": 60000}
 
 
 def test_chrome_do_turnstile_abre_fora_da_tela(monkeypatch):

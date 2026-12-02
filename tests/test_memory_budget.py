@@ -154,7 +154,7 @@ async def _done():
     return None
 
 
-def test_prelogin_nao_abre_chrome_com_pouca_ram(monkeypatch):
+def test_prelogin_mantem_sessoes_mesmo_com_pouca_ram(monkeypatch):
     created = []
     messages = []
 
@@ -165,9 +165,21 @@ def test_prelogin_nao_abre_chrome_com_pouca_ram(monkeypatch):
         def preload(self):
             pass
 
+        def get_provider_config(self, nome):
+            return {"habilitado": nome == "braspress"}
+
+        def is_available(self, nome):
+            return False
+
         def create(self, nome, **kwargs):
             created.append(nome)
-            return object()
+            class Provider:
+                async def pre_login(self):
+                    return True
+
+                async def cleanup(self):
+                    pass
+            return Provider()
 
     monkeypatch.setattr(memory_budget, "physical_ram_mb", lambda: 2048)
     monkeypatch.setattr(memory_budget, "available_ram_mb", lambda: 400)
@@ -187,12 +199,12 @@ def test_prelogin_nao_abre_chrome_com_pouca_ram(monkeypatch):
 
     pronto = asyncio.run(run())
 
-    assert created == []
+    assert created == ["braspress"]
     assert pronto is True
-    assert messages == [LOW_MEMORY_USER_MESSAGE]
+    assert any("Login concluído" in message for message in messages)
 
 
-def test_prelogin_preguicoso_espera_a_cotacao_com_pouca_ram(monkeypatch):
+def test_prelogin_preguicoso_funciona_com_pouca_ram(monkeypatch):
     monkeypatch.setattr("cotacao.session_manager._carregar_config", lambda config_path=None: {})
     monkeypatch.setattr(memory_budget, "physical_ram_mb", lambda: 2048)
     monkeypatch.setattr(memory_budget, "available_ram_mb", lambda: 400)
@@ -207,7 +219,7 @@ def test_prelogin_preguicoso_espera_a_cotacao_com_pouca_ram(monkeypatch):
             return True
 
     asyncio.run(session._executar_lazy_prelogin("trd", Provider()))
-    assert chamadas == []
+    assert chamadas == ["pre_login"]
 
 
 class _TrackingProvider:
@@ -361,7 +373,7 @@ def _rodar(monkeypatch, *, total_mb, free_mb, habilitadas, max_paralelo):
     return nomes
 
 
-def test_pouca_ram_nao_cota_duas_transportadoras_juntas(monkeypatch):
+def test_pouca_ram_cota_ate_duas_transportadoras_juntas(monkeypatch):
     nomes = _rodar(
         monkeypatch,
         total_mb=2048,
@@ -371,9 +383,8 @@ def test_pouca_ram_nao_cota_duas_transportadoras_juntas(monkeypatch):
     )
     assert nomes == {"TRD", "ALFA"}
     assert _PEAKS
-    assert max(_PEAKS) == 1
-    assert any(nome == "TRD" and ativos == 0 for nome, ativos in _CLEANUPS)
-    assert any(nome == "ALFA" and ativos == 0 for nome, ativos in _CLEANUPS)
+    assert max(_PEAKS) == 2
+    assert not _CLEANUPS
 
 
 def test_ram_alta_mantem_cotacoes_paralelas(monkeypatch):

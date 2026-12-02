@@ -329,6 +329,7 @@ class AlfaProvider(AlfaBrowserMixin, ProviderBase):
             return False
 
     async def _login(self) -> bool:
+        self._passo_atual = "login"
         if self._logged_in:
             return True
 
@@ -413,6 +414,7 @@ class AlfaProvider(AlfaBrowserMixin, ProviderBase):
         if not auto_pass:
             # Auto-pass falhou — mostra janela para resolução manual do Turnstile
             self._ensure_chrome_visible()
+            self._passo_atual = "aguardando_verificacao_portal"
             self._set_taskbar_visible(True)
             logger.info("[ALFA] Aguardando usuario resolver Turnstile e clicar Continuar...")
 
@@ -434,6 +436,7 @@ class AlfaProvider(AlfaBrowserMixin, ProviderBase):
 
         # Conecta Playwright (Turnstile já passou)
         await self._connect_playwright()
+        self._passo_atual = "abrindo_formulario"
         # Oculta janela e taskbar após login
         await self._ocultar_janela()
         self._set_taskbar_visible(False)
@@ -696,6 +699,7 @@ class AlfaProvider(AlfaBrowserMixin, ProviderBase):
     ) -> Optional[Cotacao]:
         try:
             self.last_error = None
+            self._passo_atual = "login"
             if not await self._login():
                 return None
 
@@ -712,6 +716,7 @@ class AlfaProvider(AlfaBrowserMixin, ProviderBase):
                 elif comprimento_cm > 0 and largura_cm > 0 and altura_cm > 0 and vol_total > 0:
                     cub_total = (float(comprimento_cm) * float(largura_cm) * float(altura_cm) / 1_000_000.0) * vol_total
 
+            self._passo_atual = "preenchendo_formulario"
             await self._preencher_formulario(
                 cnpj_remetente=cnpj_remetente,
                 cnpj_destinatario=cnpj_destinatario,
@@ -732,6 +737,7 @@ class AlfaProvider(AlfaBrowserMixin, ProviderBase):
 
             # Captura a response da API durante o click para não perder
             # respostas rápidas (causa raiz do delay de 30s)
+            self._passo_atual = "enviando_cotacao"
             api_response = None
             try:
                 async with self._page.expect_response(
@@ -747,6 +753,7 @@ class AlfaProvider(AlfaBrowserMixin, ProviderBase):
                 # continua sem response — fallback DOM será usado
                 pass
 
+            self._passo_atual = "lendo_resultado"
             return await self._extrair_resultado(api_response)
 
         except Exception as e:

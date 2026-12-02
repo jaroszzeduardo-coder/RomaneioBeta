@@ -41,6 +41,7 @@ from .session_manager import (
     _PRIORIDADE_LENTIDAO,
     _TIMEOUT_COTACAO_S,
     _TIMEOUT_COTACAO_PADRAO_S,
+    COOPEX_INDISPONIVEL,
     CHROME_MISSING_USER_MESSAGE,
     _is_chrome_missing_error,
 )
@@ -49,7 +50,10 @@ from .error_classifiers import (
     _is_business_error,
     _is_expected_transient_failure,
     _is_expected_transient_failure_str,
+    should_retry_quote_failure,
 )
+
+_TIMEOUT_TOTAL_COTACAO_S = 180
 
 
 @dataclass(frozen=True)
@@ -839,7 +843,7 @@ async def _executar_cotacoes_com_dados(
 
     # COOPEX (SSW)
     try:
-        if provider_factory.is_available("coopex"):
+        if not COOPEX_INDISPONIVEL and provider_factory.is_available("coopex"):
             cocfg = provider_factory.get_provider_config("coopex")
             if cocfg.get("habilitado", True):
                 incompleta = _bloquear_config_incompleta("coopex")
@@ -937,13 +941,15 @@ async def _executar_cotacoes_com_dados(
 
     # Executa primeiro as transportadoras mais lentas para reduzir tempo total.
     # Maior número = tendência de maior duração (baseado em testes reais).
-    tasks.sort(key=lambda t: _PRIORIDADE_LENTIDAO.get(str(t[0]).upper(), 0), reverse=True)
-
     # Cotações em paralelo (configurável, padrão 3). Pouca RAM reduz o teto.
     fb_cfg = effective_config.get("fretio", {}) if isinstance(effective_config, dict) else {}
-    configured_paralelo = max(1, min(7, int(fb_cfg.get("max_paralelo", 3) or 3)))
-    serial_por_memoria = memory_budget.single_chrome_mode()
-    max_paralelo = memory_budget.chrome_concurrency_limit(configured_paralelo)
+    configured_paralelo = max(1, min(2, int(fb_cfg.get("max_paralelo", 2) or 2)))
+    serial_por_memoria = False
+    max_paralelo = configured_paralelo
+    tasks.sort(
+        key=lambda t: _PRIORIDADE_LENTIDAO.get(str(t[0]).upper(), 0),
+        reverse=not serial_por_memoria,
+    )
     nomes_tasks = ", ".join(nome for nome, _provider, _kwargs in tasks)
     _log_diag(
         f"Executando {len(tasks)} cotações em paralelo "
@@ -1078,8 +1084,6 @@ async def _executar_cotacoes_com_dados(
             finally:
                 await _soltar_chrome(nome, provider)
 
-        if is_alfa and not serial_por_memoria:
-            return await _rodar()
         async with semaforo:
             _log_diag(f"Semáforo adquirido: {nome} (posição {i})")
             return await _rodar()
@@ -1154,7 +1158,7 @@ async def _executar_cotacoes_com_dados(
                         },
                     },
                 )
-            if falhas_para_retry is not None:
+            if falhas_para_retry is not None and should_retry_quote_failure(erro_str, duration_ms):
                 falhas_para_retry.append((nome_task, provider_task, kwargs_task))
                 _log_diag(f"{nome_task} enfileirada para retry após as demais completarem")
             else:
@@ -1178,7 +1182,7 @@ async def _executar_cotacoes_com_dados(
                 _finalizar(r)
                 return
             _log_diag(f"Erro em cotação {nome_task}: {erro}")
-            if falhas_para_retry is not None:
+            if falhas_para_retry is not None and should_retry_quote_failure(erro_str, duration_ms):
                 falhas_para_retry.append((nome_task, provider_task, kwargs_task))
                 _log_diag(f"{nome_task} enfileirada para retry após as demais completarem")
             else:
@@ -1328,7 +1332,7 @@ async def _executar_cotacoes_com_dados(
             # mas agendar retry exatamente como fazemos para exceções transitórias.
             if _is_expected_transient_failure_str(detalhe or ""):
                 _log_diag(f"{nome_task} falha transitória (sem report): {detalhe}")
-                if falhas_para_retry is not None:
+                if falhas_para_retry is not None and should_retry_quote_failure(detalhe, duration_ms):
                     falhas_para_retry.append((nome_task, provider_task, kwargs_task))
                     _log_diag(f"{nome_task} enfileirada para retry (transitória)")
                 else:
@@ -1369,7 +1373,7 @@ async def _executar_cotacoes_com_dados(
                     },
                 },
             )
-            if falhas_para_retry is not None:
+            if falhas_para_retry is not None and should_retry_quote_failure(detalhe, duration_ms):
                 falhas_para_retry.append((nome_task, provider_task, kwargs_task))
                 _log_diag(f"{nome_task} enfileirada para retry após as demais completarem")
             else:
@@ -1396,6 +1400,50 @@ async def _executar_cotacoes_com_dados(
         else:
             _handle_none()
 
+    deadline = time.monotonic() + _TIMEOUT_TOTAL_COTACAO_S
+
+    async def _coletar(futuros, nomes, *, retry=False):
+        nonlocal concluidas
+        pendentes = set(futuros)
+        while pendentes:
+            restante = deadline - time.monotonic()
+            if restante <= 0:
+                break
+            prontos, pendentes = await asyncio.wait(
+                pendentes, timeout=restante, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not prontos:
+                break
+            for fut in prontos:
+                try:
+                    _processar_resultado(
+                        fut.result(), resultados, None if retry else falhas_para_retry
+                    )
+                except Exception as loop_exc:
+                    _log_diag(f"Falha ao processar cotação: {loop_exc}")
+                    concluidas += 1
+                    r = ResultadoCotacao(
+                        transportadora=nomes[fut], status="erro",
+                        detalhes=f"Falha interna ao processar cotação: {loop_exc}",
+                    )
+                    resultados.append(r)
+                    _emitir_progresso(concluidas=concluidas, total=total_cotacoes, resultado=r)
+        if pendentes:
+            for fut in pendentes:
+                fut.cancel()
+            await asyncio.gather(*pendentes, return_exceptions=True)
+            for fut in pendentes:
+                concluidas += 1
+                r = ResultadoCotacao(
+                    transportadora=nomes[fut], status="erro",
+                    detalhes="Tempo total da cotação atingiu 3 minutos",
+                )
+                resultados.append(r)
+                _emitir_progresso(
+                    concluidas=concluidas, total=total_cotacoes, resultado=r,
+                    provider_status=provider_progress_from_resultado(r, stage="resultado"),
+                )
+
     # ── Rodada 1: executa todas as cotações ──
     falhas_para_retry: list[tuple[str, Any, dict[str, Any]]] = []
     if serial_por_memoria and sessao is not None:
@@ -1404,51 +1452,35 @@ async def _executar_cotacoes_com_dados(
             _log_diag("Memória baixa: fechando Chromes já abertos antes de cotar um por vez")
             await fechar_todos(set(), contexto="Memória baixa")
     futuros = []
+    nomes_futuros = {}
     for i, (nome, prov, kwargs) in enumerate(tasks):
         t = asyncio.create_task(_exec(i, nome, prov, kwargs))
         futuros.append(t)
-
-    for fut in asyncio.as_completed(futuros):
-        try:
-            res = await fut
-            _processar_resultado(res, resultados, falhas_para_retry)
-        except Exception as loop_exc:
-            tb = ''.join(traceback.format_exception(type(loop_exc), loop_exc, loop_exc.__traceback__))
-            _log_diag(f"Falha ao processar resultado de cotação: {loop_exc}\n{tb}")
-            concluidas += 1
-            r = ResultadoCotacao(
-                transportadora="GERAL", status="erro",
-                detalhes=f"Falha interna ao processar cotação: {loop_exc}",
-            )
-            resultados.append(r)
-            _emitir_progresso(concluidas=concluidas, total=total_cotacoes, resultado=r)
+        nomes_futuros[t] = nome
+    await _coletar(futuros, nomes_futuros)
 
     # ── Rodada 2: retry das que falharam (máx 1 retry, sem enfileirar de novo) ──
-    if falhas_para_retry:
+    if falhas_para_retry and deadline - time.monotonic() > 30:
         nomes_retry = ", ".join(n for n, _, _ in falhas_para_retry)
-        total_cotacoes += len(falhas_para_retry)
         _log_diag(f"Retentando {len(falhas_para_retry)} cotação(ões) que falharam: {nomes_retry}")
         _emitir_progresso(concluidas=concluidas, total=total_cotacoes)
 
         futuros_retry = []
+        nomes_retry_futuros = {}
         for i, (nome, prov, kwargs) in enumerate(falhas_para_retry):
             t = asyncio.create_task(_exec(i, nome, prov, kwargs))
             futuros_retry.append(t)
-
-        for fut in asyncio.as_completed(futuros_retry):
-            try:
-                res = await fut
-                _processar_resultado(res, resultados, None)  # None = não enfileira de novo
-            except Exception as loop_exc:
-                tb = ''.join(traceback.format_exception(type(loop_exc), loop_exc, loop_exc.__traceback__))
-                _log_diag(f"Falha ao processar retry de cotação: {loop_exc}\n{tb}")
-                concluidas += 1
-                r = ResultadoCotacao(
-                    transportadora="GERAL", status="erro",
-                    detalhes=f"Falha interna no retry: {loop_exc}",
-                )
-                resultados.append(r)
-                _emitir_progresso(concluidas=concluidas, total=total_cotacoes, resultado=r)
+            nomes_retry_futuros[t] = nome
+        await _coletar(futuros_retry, nomes_retry_futuros, retry=True)
+    elif falhas_para_retry:
+        for nome, _prov, _kwargs in falhas_para_retry:
+            concluidas += 1
+            r = ResultadoCotacao(
+                transportadora=nome, status="erro",
+                detalhes="Nova tentativa dispensada pelo limite total de 3 minutos",
+            )
+            resultados.append(r)
+            _emitir_progresso(concluidas=concluidas, total=total_cotacoes, resultado=r)
 
     # Cleanup de providers criados ad-hoc (quando sessao=None)
     if sessao is None and tasks:

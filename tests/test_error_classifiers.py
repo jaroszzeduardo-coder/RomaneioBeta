@@ -25,6 +25,14 @@ from cotacao.orchestrator import (
 )
 from cotacao.error_context import is_expected_prelogin_failure
 from cotacao.error_classifiers import _TRANSIENT_PATTERNS, _PRELOGIN_CONTROLLED_PATTERNS
+from cotacao.error_classifiers import should_retry_quote_failure
+
+
+def test_nao_repete_falha_lenta_ou_bloqueio_de_portal():
+    assert not should_retry_quote_failure("Erro de rede", 30_000)
+    assert not should_retry_quote_failure("Eucatur: reCAPTCHA exige confirmação no portal", 5_000)
+    assert not should_retry_quote_failure("Valor do frete não encontrado no resultado", 5_000)
+    assert should_retry_quote_failure("net::ERR_CONNECTION_RESET", 5_000)
 
 
 _BUSINESS_PHRASES = (
