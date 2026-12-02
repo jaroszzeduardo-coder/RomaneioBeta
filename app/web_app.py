@@ -217,6 +217,16 @@ class Api(ConfigMixin, StartupMixin, RastreioMixin, CotacaoMixin, RomaneioMixin)
         self._sessao = TransportadoraSession(config_path=self._config_path)
         self._loop = AsyncWorkerLoop(name="WebAsyncLoop")
 
+    def _iniciar_prelogin(self) -> None:
+        try:
+            self._ensure_backend()
+            sessao = self._sessao
+            self._loop.submit(lambda: sessao.inicializar(
+                callback=self._cb_status, login_status_callback=self._cb_login,
+            ))
+        except Exception:
+            pass
+
     # ── NF-e ────────────────────────────────────────────────────────────────
     def nfe_selecionar(self) -> dict:
         if self._window is None:
@@ -342,6 +352,7 @@ class Api(ConfigMixin, StartupMixin, RastreioMixin, CotacaoMixin, RomaneioMixin)
         # JavascriptException ('_returnValuesCallbacks.abrir_app.<id> is not a
         # function'). Devolvemos o destino relativo (mesma pasta web/) e o cliente
         # navega na sequência, já com o callback resolvido — sem corrida.
+        self._iniciar_prelogin()
         return {"ok": True, "navegar": "index.html"}
 
     def trocar_empresa(self) -> dict:

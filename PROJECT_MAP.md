@@ -147,7 +147,7 @@ Modulo dividido:
 - `app/cotacao/romaneio_parser.py`: extracao de dados do romaneio colado/processado.
 - `app/cotacao/session_manager.py`: sessoes/providers reaproveitaveis.
 - `app/cotacao/memory_budget.py`: limite de Chromes simultaneos conforme a RAM. Em pouca memoria a cotacao abre um Chrome por vez, sem mudar o preenchimento dos portais.
-- `app/cotacao/orchestrator.py`: prepara dados, valida e executa providers.
+- `app/cotacao/orchestrator.py`: prepara dados, valida e executa providers; limita a rodada de cotação a 3 minutos e preserva resultados já recebidos.
 - `app/cotacao/error_context.py`: contexto de erro por provider.
 
 Fluxo de cotacao:
@@ -228,6 +228,8 @@ Campos minimos por provider:
 Observacao operacional:
 
 - Braspress: o login em `/w/cliente/view` exige Cloudflare Turnstile. Se o token não passa sozinho, abre um Chrome normal (`--do-not-de-elevate`, sem job do app e sem Playwright) para a pessoa marcar "Confirme que é humano". O Acessar só é clicado depois do visto. A cotação segue na mesma aba; se `/w/cotacao/view` mostrar ENTRAR de novo, preenche e envia quando o visto já está verde. A opção `headless` configurada não é alterada.
+- Braspress: `braspress_browser.py` serve scripts públicos do portal após a troca de Chrome; `braspress_playwright.py` aguarda ou inicializa a validação JavaScript antes do envio do formulário. O remetente do frete normal usa o CNPJ da conta.
+- Eucatur: `eucatur.py` detecta o reCAPTCHA que aparece depois do primeiro envio do login e mostra o Chrome por até 45 segundos para confirmação; sem token, devolve erro explícito.
 - Translovato usa o modal de login da solicitacao de cotacao; aguarda o redirecionamento antes de repetir Entrar e confirma o CEP do romaneio depois da consulta do CNPJ.
 - O numero do endereco de destino extraido do romaneio colado e enviado ao formulario atual da Rodonaves.
 - Rodonaves deve abrir primeiro o portal oficial (`login_url` configurado ou `https://rodonaves.com.br/portaldocliente`) para estabelecer sessão/login; `https://rodonaves.com.br/cotacao` é o destino de cotação. URLs antigas de `cliente.rte.com.br`, `sistema.rte.com.br`, `/Quotation` e SSW são tratadas como legadas.

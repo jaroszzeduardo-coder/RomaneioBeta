@@ -49,7 +49,7 @@
           <label class="field"><span class="field-label">Nome da empresa</span><input class="field-input" id="cEmp" value="${F().esc(e.nome)}" disabled/></label>
           <label class="field"><span class="field-label">CEP de origem</span><input class="field-input" id="cCep" value="${F().esc(F().cep(e.cep_origem))}" placeholder="00000-000"/></label>
           <label class="field"><span class="field-label">Documento pagador padrão</span><input class="field-input" id="cPag" value="${F().esc(e.cnpj_pagador)}" placeholder="CNPJ/CPF padrão"/></label>
-          <label class="field"><span class="field-label">Cotações paralelas (1–7)</span><input class="field-input" id="cPar" value="${e.paralelas}" inputmode="numeric"/></label>
+          <label class="field"><span class="field-label">Cotações paralelas (1–2)</span><input class="field-input" id="cPar" value="${e.paralelas}" inputmode="numeric"/></label>
         </div>
         <button class="btn btn-primary" id="cSaveEmp" type="button">Salvar</button>
       </div>`,

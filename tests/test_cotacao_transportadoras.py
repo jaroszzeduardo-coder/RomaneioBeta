@@ -367,6 +367,7 @@ def test_eucatur_mais_de_11_volumes_com_cubagem_nao_bloqueia(monkeypatch):
 
 def test_coopex_mais_de_11_volumes_com_cubagem_nao_bloqueia(monkeypatch):
     """COOPEX > 11 volumes deve seguir para o provider quando há cubagem total."""
+    monkeypatch.setattr("cotacao.orchestrator.COOPEX_INDISPONIVEL", False)
     monkeypatch.setattr(deps, "carrier_enabled_or_message", lambda carrier: (True, ""))
     reportados = []
     monkeypatch.setattr(deps, "report_error_message", lambda *a, **kw: reportados.append(a))
@@ -906,6 +907,7 @@ def test_rodonaves_transient_errors_viram_falha_controlada(monkeypatch):
 
 
 def test_copex_timeout_aguardando_resultado_falha_controlada(monkeypatch):
+    monkeypatch.setattr("cotacao.orchestrator.COOPEX_INDISPONIVEL", False)
     """Timeout no passo aguardando_resultado da Copex vira falha controlada sem report_error."""
     monkeypatch.setattr(deps, "carrier_enabled_or_message", lambda carrier: (True, ""))
     report_calls = []
@@ -1098,6 +1100,7 @@ def test_eucatur_falha_com_mensagem_clara_sem_documento_pagador(monkeypatch):
 
 
 def test_coopex_usa_documento_pagador_padrao_da_empresa(monkeypatch):
+    monkeypatch.setattr("cotacao.orchestrator.COOPEX_INDISPONIVEL", False)
     monkeypatch.setattr(deps, "carrier_enabled_or_message", lambda carrier: (True, ""))
     chamadas = []
 

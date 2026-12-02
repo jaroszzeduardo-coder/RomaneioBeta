@@ -282,16 +282,14 @@ class EucaturProvider(ProviderBase):
         if page is None:
             return None
         ancora = page.frame_locator("iframe[src*='api2/anchor']").locator("#recaptcha-anchor")
-        for _ in range(16):
-            try:
-                if await ancora.count() > 0:
-                    return ancora
-            except Exception:
-                return None
-            await page.wait_for_timeout(500)
+        try:
+            if await ancora.count() > 0:
+                return ancora
+        except Exception:
+            return None
         return None
 
-    async def _aguardar_recaptcha(self) -> bool:
+    async def _aguardar_recaptcha(self, timeout_s: float | None = None) -> bool:
         """Marca o reCAPTCHA do login no Chrome real e espera o token, sem clique da pessoa."""
         if len(await self._token_recaptcha()) > 20:
             return True
@@ -307,14 +305,40 @@ class EucaturProvider(ProviderBase):
                 await ancora.click(timeout=8000)
             except Exception as exc:
                 logger.warning("[%s] Clique automático no reCAPTCHA não registrou: %s", self.nome, exc)
-        limite = float(self._RECAPTCHA_TIMEOUT_S or 0)
-        loops = max(1, int(limite / 0.5))
-        for _ in range(loops):
-            await self._page.wait_for_timeout(500)
-            if len(await self._token_recaptcha()) > 20:
-                logger.info("[%s] reCAPTCHA do login concluído automaticamente", self.nome)
-                return True
-        return False
+        limite = float(self._RECAPTCHA_TIMEOUT_S if timeout_s is None else timeout_s)
+        try:
+            await self._page.wait_for_function(
+                "() => (document.querySelector('textarea[name=\"g-recaptcha-response\"]')?.value || '').length > 20",
+                timeout=max(1, int(limite * 1000)),
+            )
+            logger.info("[%s] reCAPTCHA do login concluído automaticamente", self.nome)
+            return True
+        except PlaywrightTimeoutError:
+            return False
+
+    async def _aguardar_recaptcha_usuario(self) -> bool:
+        from fretio.providers._win_taskbar import posicionar_janela_por_pagina
+
+        if len(await self._token_recaptcha()) > 20:
+            return True
+        await self._page.evaluate("document.title = 'Fretio: confirme o reCAPTCHA da Eucatur'")
+        mostrou = await posicionar_janela_por_pagina(
+            self._page, left=200, top=80, width=980, height=760, bring_to_front=True
+        )
+        if not mostrou:
+            return False
+        try:
+            await self._page.wait_for_function(
+                "() => (document.querySelector('textarea[name=\"g-recaptcha-response\"]')?.value || '').length > 20",
+                timeout=90000,
+            )
+            return True
+        except PlaywrightTimeoutError:
+            return False
+        finally:
+            await posicionar_janela_por_pagina(
+                self._page, left=-3000, top=-3000, width=900, height=760
+            )
 
     async def _login(self):
         """Faz login no portal SSW."""
@@ -333,20 +357,21 @@ class EucaturProvider(ProviderBase):
             await self._page.locator('input[name=f1]').fill(self.dominio)
             await self._page.locator('input[name=f3]').fill(self.usuario)
             await self._page.locator('input[name=f4]').fill(self.senha)
-            if not await self._aguardar_recaptcha():
-                raise RuntimeError("Eucatur: reCAPTCHA do login não concluiu sozinho")
+            if await self._ancora_recaptcha() and not await self._aguardar_recaptcha_usuario():
+                raise RuntimeError("Eucatur: reCAPTCHA exige confirmação no portal")
             await self._page.locator('a:has-text("►")').click()
 
-            # Aguarda redirecionamento pós-login (polling reativo até 10s)
-            login_ok = False
-            for _wait in range(100):
-                await self._page.wait_for_timeout(100)
-                url = self._page.url
-                if 'ssw0422' not in url or 'menu' in url:
-                    login_ok = True
-                    break
-            if not login_ok:
-                raise Exception(f"Login falhou, URL: {self._page.url}")
+            evento = await self._aguardar_evento_login()
+            if evento == "captcha":
+                if not await self._aguardar_recaptcha_usuario():
+                    raise RuntimeError("Eucatur: reCAPTCHA exige confirmação no portal")
+                if 'ssw0422' in self._page.url:
+                    await self._page.locator('a:has-text("►")').click()
+                    evento = await self._aguardar_evento_login(detectar_captcha=False)
+                else:
+                    evento = "ok"
+            if evento != "ok":
+                raise RuntimeError("Eucatur: portal não confirmou o login")
 
             logger.info(f"[{self.nome}] Login OK")
             self._logged_in = True
@@ -354,6 +379,37 @@ class EucaturProvider(ProviderBase):
             self.last_error = f"Erro no login: {e}"
             logger.error(f"[{self.nome}] {self.last_error}")
             raise
+
+    async def _aguardar_evento_login(self, *, detectar_captcha: bool = True) -> str:
+        url = self._page.url
+        if 'ssw0422' not in url or 'menu' in url:
+            return "ok"
+        if detectar_captcha and await self._page.locator("iframe[src*='api2/anchor']").count():
+            return "captcha"
+        espera_login = asyncio.create_task(
+            self._page.wait_for_url(lambda target: 'ssw0422' not in str(target) or 'menu' in str(target), timeout=20000)
+        )
+        eventos = {espera_login: "ok"}
+        if detectar_captcha:
+            espera_captcha = asyncio.create_task(
+                self._page.locator("iframe[src*='api2/anchor']").wait_for(state="attached", timeout=20000)
+            )
+            eventos[espera_captcha] = "captcha"
+        try:
+            pendentes = set(eventos)
+            while pendentes:
+                prontos, pendentes = await asyncio.wait(
+                    pendentes, return_when=asyncio.FIRST_COMPLETED
+                )
+                for pronto in prontos:
+                    if not pronto.exception():
+                        return eventos[pronto]
+            return "sem_resposta"
+        finally:
+            for tarefa in eventos:
+                if not tarefa.done():
+                    tarefa.cancel()
+            await asyncio.gather(*eventos, return_exceptions=True)
 
     async def pre_login(self):
         """Inicializa browser e faz login antecipadamente."""
@@ -649,6 +705,8 @@ class EucaturProvider(ProviderBase):
 
         # Capturar resposta XML do submit
         xml_responses = []
+        resposta_pronta = asyncio.Event()
+        self._response_signals = []
 
         async def capture_response(response):
             url = response.url.lower()
@@ -656,6 +714,25 @@ class EucaturProvider(ProviderBase):
                 try:
                     body = await response.text()
                     xml_responses.append(body)
+                    tags = sorted(set(re.findall(r'<([A-Za-z][\w:-]*)\b', body)))
+                    message_match = re.search(r'<mensagem>(.*?)</mensagem>', body, re.IGNORECASE | re.DOTALL)
+                    message = re.sub(r'<[^>]+>', ' ', message_match.group(1)) if message_match else ''
+                    message = re.sub(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+', '[EMAIL]', message)
+                    message = re.sub(r'\d', '*', message).strip()[:120]
+                    self._response_signals.append({
+                        "status": response.status,
+                        "length": len(body),
+                        "tags": tags[:20],
+                        "has_error": bool(re.search(r'<erro>[^<]+</erro>', body, re.IGNORECASE)),
+                        "message": message,
+                    })
+                    self._response_signals = self._response_signals[-20:]
+                    rejeicao = bool(re.search(
+                        r'<mensagem>[^<]*(?:deve|obrigat|inv[aá]lid|incorret|erro|n[aã]o|sem\s)',
+                        body, re.IGNORECASE,
+                    ))
+                    if rejeicao or re.search(r'<(?:erro|vlr_frete|valor_frete|total_frete|nro_cotacao)>', body, re.IGNORECASE):
+                        resposta_pronta.set()
                 except Exception:
                     pass
 
@@ -663,43 +740,57 @@ class EucaturProvider(ProviderBase):
         page.on('response', handler)
 
         try:
-            return await self._submeter_e_extrair_inner(page, xml_responses)
+            return await self._submeter_e_extrair_inner(page, xml_responses, resposta_pronta)
         finally:
             page.remove_listener('response', handler)
 
-    async def _submeter_e_extrair_inner(self, page, xml_responses) -> Optional[Cotacao]:
+    async def _submeter_e_extrair_inner(self, page, xml_responses, resposta_pronta) -> Optional[Cotacao]:
         # Submit via sim()
-        await page.evaluate('() => { if (typeof sim === "function") sim(); }')
+        if not await page.evaluate('() => typeof sim === "function"'):
+            raise RuntimeError("Eucatur: função de envio da cotação não carregou")
+        await page.evaluate('() => sim()')
 
-        # Polling reativo: aguardar vlr_frete ser populado no DOM (até 25s)
-        results = {}
-        for _poll in range(160):
-            await page.wait_for_timeout(150)
-            results = await page.evaluate('''() => {
+        espera_valor = asyncio.create_task(page.wait_for_function('''() => {
+            const names = ['vlr_frete', 'valor_frete', 'total_frete', 'vlr_total_frete'];
+            return names.some(name => {
+                const value = document.querySelector(`input[name="${name}"]`)?.value?.trim();
+                return value && value !== '0,00';
+            });
+        }''', timeout=25000))
+        espera_resposta = asyncio.create_task(resposta_pronta.wait())
+        try:
+            await asyncio.wait(
+                {espera_valor, espera_resposta}, timeout=25,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for tarefa in (espera_valor, espera_resposta):
+                if not tarefa.done():
+                    tarefa.cancel()
+            await asyncio.gather(espera_valor, espera_resposta, return_exceptions=True)
+
+        results = await page.evaluate('''() => {
                 const result = {};
                 document.querySelectorAll('input').forEach(el => {
                     if (el.name) result[el.name] = el.value || '';
                 });
                 return result;
             }''')
-            vlr = (results.get('vlr_frete', '') or results.get('vlr_total', '') or
-                   results.get('valor_frete', '') or results.get('total_geral', '') or
-                   results.get('total_frete', ''))
-            if vlr and vlr != '0,00':
-                logger.info(f"[{self.nome}] vlr_frete encontrado após {(_poll+1)*0.15:.1f}s")
-                break
-            # Se XML retornou erro, não precisa continuar esperando
-            if xml_responses:
-                for xml in xml_responses:
-                    if '<erro>' in xml and 'ERRO' in xml.upper():
-                        logger.info(f"[{self.nome}] Erro XML detectado, parando polling")
-                        break
-                else:
-                    continue
-                break
 
         resultado_seguro = re.sub(r"(?<!\d)\d{11,14}(?!\d)", "***", str(results))
         logger.info(f"[{self.nome}] Campos resultado DOM: {resultado_seguro}")
+
+        for xml in xml_responses:
+            message_match = re.search(r'<mensagem>(.*?)</mensagem>', xml, re.IGNORECASE | re.DOTALL)
+            if not message_match:
+                continue
+            message = re.sub(r'<[^>]+>', ' ', message_match.group(1))
+            message = re.sub(r'\s+', ' ', message).strip()
+            if re.search(r'(deve|obrigat|inv[aá]lid|incorret|erro|n[aã]o|sem\s)', message, re.IGNORECASE):
+                message = re.sub(r'(?<!\d)\d{11,14}(?!\d)', '[CNPJ]', message)
+                message = re.sub(r'(?<!\d)\d{5}-?\d{3}(?!\d)', '[CEP]', message)
+                self.last_error = f"Eucatur: {message[:180]}"
+                return None
 
         # Verificar erros na resposta XML
         erro = None
@@ -732,17 +823,6 @@ class EucaturProvider(ProviderBase):
         vlr_frete_str = (results.get('vlr_frete', '') or results.get('vlr_total', '') or
                         results.get('valor_frete', '') or results.get('total_geral', '') or
                         results.get('total_frete', ''))
-        # Fallback DOM: buscar em todo campo com nome contendo vlr/valor/total/frete/coleta
-        if not vlr_frete_str or vlr_frete_str == '0,00':
-            for name, val in results.items():
-                if not val or val == '0,00':
-                    continue
-                nl = name.lower()
-                if any(kw in nl for kw in ('vlr', 'valor', 'total', 'frete', 'coleta')):
-                    if re.match(r'[\d.]+,\d{2}$', val):
-                        vlr_frete_str = val
-                        logger.info(f"[{self.nome}] valor encontrado em campo DOM '{name}': {val}")
-                        break
         nro_cotacao = results.get('nro_cotacao', '') or results.get('nr_cotacao', '')
         prazo_str = results.get('prazo', '')
 
@@ -767,88 +847,9 @@ class EucaturProvider(ProviderBase):
                     if m_prazo:
                         prazo_str = m_prazo.group(1).strip()
 
-        # Fallback 2: buscar valor monetário em qualquer campo visível da página
         if not vlr_frete_str or vlr_frete_str == '0,00':
-            try:
-                page_data = await page.evaluate('''() => {
-                    const result = {};
-                    const els = document.querySelectorAll('td, span, div, label, b, strong');
-                    for (const el of els) {
-                        const txt = (el.innerText || '').trim();
-                        if (!txt) continue;
-                        const parent = el.closest('tr, div, section');
-                        const ctx = (parent ? parent.innerText : '').toLowerCase();
-                        if (ctx.includes('frete') || ctx.includes('total')) {
-                            const m = txt.match(/^[\\d.,]+$/);
-                            if (m && txt.length >= 3 && txt.includes(',')) {
-                                result['frete_text'] = txt;
-                                break;
-                            }
-                        }
-                    }
-                    return result;
-                }''')
-                frete_text = page_data.get('frete_text', '')
-                if frete_text and frete_text != '0,00':
-                    vlr_frete_str = frete_text
-                    logger.info(f"[{self.nome}] vlr_frete extraído de texto visível: {vlr_frete_str}")
-            except Exception as e:
-                logger.debug(f"[{self.nome}] Fallback texto visível falhou: {e}")
-
-        # Fallback 3: buscar valor monetário nos XMLs brutos com regex mais amplo
-        if (not vlr_frete_str or vlr_frete_str == '0,00') and xml_responses:
-            for xml in xml_responses:
-                m_gen = re.search(r'frete[^>]*>(\d[\d.,]+)<', xml, re.IGNORECASE)
-                if m_gen:
-                    candidate = m_gen.group(1).strip()
-                    if candidate and candidate != '0,00':
-                        vlr_frete_str = candidate
-                        logger.info(f"[{self.nome}] vlr_frete extraído via regex genérico XML: {vlr_frete_str}")
-                        break
-
-        # Fallback 4: buscar qualquer valor monetário nos XMLs (sem contexto 'frete')
-        if (not vlr_frete_str or vlr_frete_str == '0,00') and xml_responses:
-            for xml in xml_responses:
-                for m_tag in re.finditer(r'<(\w+)>([\d.,]+)</\1>', xml):
-                    tag_name = m_tag.group(1).lower()
-                    tag_val = m_tag.group(2).strip()
-                    if any(skip in tag_name for skip in ('erro', 'prazo', 'cep', 'cnpj', 'cpf', 'ie', 'nro', 'qtd', 'peso', 'cubagem', 'volume', 'ddd', 'fone')):
-                        continue
-                    if ',' in tag_val and tag_val != '0,00' and len(tag_val) >= 4:
-                        vlr_frete_str = tag_val
-                        logger.info(f"[{self.nome}] vlr_frete extraído de XML tag <{tag_name}>: {vlr_frete_str}")
-                        break
-                if vlr_frete_str and vlr_frete_str != '0,00':
-                    break
-
-        # Fallback 5: extrair todo texto visível da página e procurar valor monetário
-        if not vlr_frete_str or vlr_frete_str == '0,00':
-            try:
-                page_text = await page.evaluate('() => document.body?.innerText || ""')
-                if page_text:
-                    for m_val in re.finditer(r'R?\$?\s*([\d.]+,\d{2})', page_text):
-                        val_candidate = m_val.group(1).strip()
-                        if val_candidate and val_candidate != '0,00':
-                            start = max(0, m_val.start() - 100)
-                            end = min(len(page_text), m_val.end() + 100)
-                            context = page_text[start:end].lower()
-                            if any(kw in context for kw in ('frete', 'total', 'valor', 'coleta', 'cotação', 'cotacao')):
-                                vlr_frete_str = val_candidate
-                                logger.info(f"[{self.nome}] vlr_frete extraído do texto da página: {vlr_frete_str}")
-                                break
-            except Exception as e:
-                logger.debug(f"[{self.nome}] Fallback texto completo falhou: {e}")
-
-        if not vlr_frete_str or vlr_frete_str == '0,00':
-            # Log de diagnóstico: XMLs capturados para análise futura (sanitizado)
-            if xml_responses:
-                for idx, xml in enumerate(xml_responses):
-                    logger.warning(
-                        f"[{self.nome}] XML #{idx+1} capturado ({len(xml)} chars): "
-                        f"{_sanitize_ssw_xml_excerpt(xml)}"
-                    )
-            self.last_error = "Sem valor de frete retornado"
-            logger.warning(f"[{self.nome}] {self.last_error} (campos DOM: vlr_frete={vlr_frete_str!r}, nro_cotacao={nro_cotacao!r}, prazo={prazo_str!r})")
+            self.last_error = "Portal da Eucatur não retornou valor de frete"
+            logger.warning("[%s] %s", self.nome, self.last_error)
             return None
 
         # Parse valor do frete

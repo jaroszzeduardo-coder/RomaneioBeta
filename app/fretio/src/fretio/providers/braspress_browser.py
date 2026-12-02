@@ -1,5 +1,8 @@
 """Mixin de browser/sessão/cleanup do provider Braspress (métodos movidos de braspress_playwright.py)."""
+import asyncio
 import subprocess
+import urllib.request
+from urllib.parse import urlsplit
 
 from fretio.logging_conf import get_logger
 
@@ -52,8 +55,37 @@ class BraspressBrowserMixin:
         )
         from fretio.providers.provider_utils import apply_performance_route_filters
         await apply_performance_route_filters(self._context)
+        await self._instalar_rota_scripts_publicos()
         self._page = await self._context.new_page()
         self._page.set_default_timeout(30000)
+
+    async def _instalar_rota_scripts_publicos(self) -> None:
+        if getattr(self, "_scripts_route_context", None) is self._context:
+            return
+        static_cache = getattr(self, "_static_script_cache", None)
+        if static_cache is None:
+            static_cache = {}
+            self._static_script_cache = static_cache
+
+        async def _servir_script_publico(route):
+            url = route.request.url
+            parsed = urlsplit(url)
+            if parsed.hostname != "www.braspress.com.br" or not parsed.path.startswith("/static/js/"):
+                await route.continue_()
+                return
+            try:
+                if url not in static_cache:
+                    def _baixar():
+                        with urllib.request.urlopen(url, timeout=5) as response:
+                            return response.read()
+                    static_cache[url] = await asyncio.to_thread(_baixar)
+                await route.fulfill(status=200, content_type="application/javascript", body=static_cache[url])
+                self._static_script_served = getattr(self, "_static_script_served", 0) + 1
+            except Exception:
+                await route.continue_()
+
+        await self._context.route("https://www.braspress.com.br/static/js/**", _servir_script_publico)
+        self._scripts_route_context = self._context
 
     async def _mostrar_janela_captcha(self) -> None:
         """Traz o Chrome para a frente só enquanto a pessoa conclui o Turnstile."""

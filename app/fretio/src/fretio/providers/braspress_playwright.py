@@ -4,6 +4,7 @@ from typing import Optional
 import asyncio
 import json
 import re
+import urllib.request
 
 from playwright.async_api import async_playwright
 
@@ -308,8 +309,21 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
 
         port = int(self._debug_port)
         hint = "braspress.com"
-        # Uma única ligação, só para preencher a senha. O socket fecha em seguida.
-        await asyncio.sleep(1.5)
+        # A aba aparece no CDP antes de o formulário terminar de carregar.
+        for _ in range(30):
+            pronto = await cdp_eval(
+                port,
+                "!!(document.querySelector('#inputLogin') && document.querySelector('input[name=\"pass\"]'))",
+                host_hint=hint,
+            )
+            if pronto is True:
+                break
+            await asyncio.sleep(1)
+        else:
+            self.last_error = "Login falhou: formulário da Braspress não carregou no Chrome"
+            return False
+
+        # A ligação de preenchimento fecha antes de aguardar o Turnstile.
         preenchido = await cdp_eval(port, self._js_preparar_captcha_humano(), host_hint=hint)
         if preenchido is not True:
             self.last_error = "Login falhou: não foi possível preencher o login da Braspress"
@@ -430,6 +444,7 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                 return True
             logger.info("[Braspress] Fazendo login...")
             self.last_error = None
+            self._captcha_ja_enviado = False
             try:
                 await self._abrir_formulario_login()
                 if not await self._resolver_turnstile_se_necessario():
@@ -458,6 +473,50 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
         except Exception:
             return False
 
+    async def _preparar_js_cotacao(self, page) -> None:
+        await page.wait_for_function(
+            """() => {
+                const fn = window.jQuery?.fn;
+                if (fn && window.jQuery('#formCotacao').data('formValidation')) return true;
+                return !!(fn?.formValidation && fn?.mask && fn?.maskMoney && fn?.tooltipster);
+            }""",
+            timeout=60000,
+        )
+        if await page.evaluate("() => !!window.jQuery('#formCotacao').data('formValidation')"):
+            return
+        await page.evaluate("() => window.stop()")
+        if not await page.evaluate("() => !!window.cotacao"):
+            cache = getattr(self, "_static_script_cache", {})
+            script = next(
+                (body for url, body in cache.items() if "/static/js/cotacao/view_v2.js" in url),
+                None,
+            )
+            if script is None:
+                def _baixar():
+                    with urllib.request.urlopen(
+                        "https://www.braspress.com.br/static/js/cotacao/view_v2.js", timeout=8
+                    ) as response:
+                        return response.read()
+                script = await asyncio.to_thread(_baixar)
+            await page.add_script_tag(content=script.decode("utf-8", errors="replace"))
+        await page.evaluate("() => window.cotacao.init()")
+        if not await page.evaluate("() => !!window.jQuery('#formCotacao').data('formValidation')"):
+            raise RuntimeError("Braspress: validação do formulário não carregou")
+
+    async def _abrir_pagina_cotacao(self, page) -> None:
+        self._passo_atual = "abrindo_cotacao"
+        await self._instalar_rota_scripts_publicos()
+        await page.goto(self.COTACAO_URL, wait_until="commit", timeout=60000)
+        await page.wait_for_function(
+            """() => {
+                const visivel = seletor => [...document.querySelectorAll(seletor)].some(
+                    el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+                );
+                return visivel('#inputLogin') || visivel('#btnCalcular');
+            }""",
+            timeout=60000,
+        )
+
     async def _entrar_na_cotacao(self, page) -> bool:
         # /w/cotacao/view mostra ENTRAR mesmo depois do login em /w/cliente/view.
         # Nessa janela o visto do Turnstile já pode estar verde.
@@ -485,7 +544,7 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
             if page is None:
                 self.last_error = "Login falhou: a cotação continuou na tela de entrar"
                 return False
-            await page.goto(self.COTACAO_URL, wait_until="domcontentloaded", timeout=15000)
+            await self._abrir_pagina_cotacao(page)
             for _ in range(40):
                 if not await self._cotacao_ainda_no_login(page):
                     return True
@@ -550,7 +609,7 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                 page = self._page
 
             # ── PÁGINA DE COTAÇÃO ──────────────────────────────────
-            await page.goto(self.COTACAO_URL, wait_until="domcontentloaded", timeout=15000)
+            await self._abrir_pagina_cotacao(page)
             await page.wait_for_timeout(500)
 
             # Verificar se sessão expirou (redirecionou para login)
@@ -560,11 +619,13 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                 self._logged_in = False
                 if not await self._login():
                     return None
-                await page.goto(self.COTACAO_URL, wait_until="domcontentloaded", timeout=15000)
+                page = self._page
+                await self._abrir_pagina_cotacao(page)
                 await page.wait_for_timeout(500)
 
             if not await self._entrar_na_cotacao(page):
                 return None
+            page = self._page
 
             # ── FECHAR MODAL/POPUP ─────────────────────────────────
             for _ in range(3):
@@ -596,6 +657,8 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                 except Exception:
                     pass
 
+            await self._preparar_js_cotacao(page)
+
             # Fechar #alertXmlModal se apareceu após carregamento
             await self._fechar_alert_xml_modal(page)
 
@@ -606,7 +669,7 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                     await page.locator("#modal").wait_for(state="attached", timeout=10000)
                 except Exception:
                     logger.warning("[Braspress] Select #modal não encontrado, tentando reload...")
-                    await page.goto(self.COTACAO_URL, wait_until="domcontentloaded", timeout=15000)
+                    await self._abrir_pagina_cotacao(page)
                     await page.wait_for_timeout(500)
                     # Fechar modais/popups pós-reload
                     for _ in range(3):
@@ -637,8 +700,8 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
             # Remover #alertXmlModal antes de interagir com o formulário
             await self._fechar_alert_xml_modal(page)
 
-            # CNPJ Remetente (preencher quando fornecido, ex: modo FOB fornecedor)
-            cnpj_rem = self._digits(cnpj_remetente) if cnpj_remetente else ""
+            # No frete normal, o remetente é a empresa da conta Braspress.
+            cnpj_rem = self._digits(cnpj_remetente) if cnpj_remetente else self._digits(self.cnpj)
             if cnpj_rem:
                 await page.locator("#cnpjRemetente").click()
                 await page.locator("#cnpjRemetente").press("Control+a")
@@ -647,7 +710,7 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                 await page.wait_for_timeout(500)
 
             # CNPJ Destinatário
-            if cnpj_rem:
+            if cnpj_remetente:
                 cnpj_dest = self.cnpj
             else:
                 cnpj_dest = self._digits(cnpj_destinatario) if cnpj_destinatario else ""
@@ -688,7 +751,7 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                 await page.wait_for_timeout(400)
 
             # Preencher CEPs manualmente se não foram auto-preenchidos
-            if len(cep_orig_auto) != 8:
+            if cep_orig_auto != self._digits(origem):
                 logger.info("[Braspress] CEP Origem não auto-preenchido, preenchendo manualmente...")
                 try:
                     await page.locator("#cepOrigem").click(timeout=10000)
@@ -707,7 +770,7 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                         el.dispatchEvent(new Event('blur', {bubbles: true}));
                     }""", self._digits(origem))
                 await page.wait_for_timeout(500)
-            if len(cep_dest_auto) != 8:
+            if cep_dest_auto != self._digits(destino):
                 logger.info("[Braspress] CEP Destino não auto-preenchido, preenchendo manualmente...")
                 try:
                     await page.locator("#cepDestino").click(timeout=10000)
@@ -881,7 +944,7 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
 
             # Verificar e corrigir CEP Destino antes de calcular
             cep_dest_check = self._digits(str(form_check.get("cepDest", "")))
-            if len(cep_dest_check) != 8:
+            if cep_dest_check != self._digits(destino):
                 logger.warning(f"[Braspress] CEP Destino vazio/incorreto antes de calcular: '{form_check.get('cepDest')}', re-preenchendo...")
                 dest_digits = self._digits(destino)
                 try:
@@ -906,14 +969,14 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                     await page.wait_for_timeout(500)
                 # Verificar novamente
                 cep_dest_recheck = await page.evaluate("() => document.getElementById('cepDestino')?.value || ''")
-                if len(self._digits(str(cep_dest_recheck))) != 8:
+                if self._digits(str(cep_dest_recheck)) != dest_digits:
                     self.last_error = f"CEP Destino não preenchido após retry: '{cep_dest_recheck}'"
                     logger.error(f"[Braspress] {self.last_error}")
                     return None
 
             # Verificar e corrigir CEP Origem
             cep_orig_check = self._digits(str(form_check.get("cepOrig", "")))
-            if len(cep_orig_check) != 8:
+            if cep_orig_check != self._digits(origem):
                 logger.warning(f"[Braspress] CEP Origem vazio/incorreto antes de calcular: '{form_check.get('cepOrig')}', re-preenchendo...")
                 orig_digits = self._digits(origem)
                 try:
@@ -923,6 +986,7 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                     await loc_orig.type(orig_digits, delay=50)
                     await page.keyboard.press("Tab")
                     await page.wait_for_timeout(500)
+
                 except Exception:
                     await page.evaluate("""(cep) => {
                         const el = document.getElementById('cepOrigem');
@@ -937,6 +1001,21 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                     }""", orig_digits)
                     await page.wait_for_timeout(500)
 
+            ceps_finais = await page.evaluate("""() => ({
+                origem: document.getElementById('cepOrigem')?.value || '',
+                destino: document.getElementById('cepDestino')?.value || ''
+            })""")
+            if (self._digits(str(ceps_finais.get('origem', ''))) != self._digits(origem)
+                    or self._digits(str(ceps_finais.get('destino', ''))) != self._digits(destino)):
+                self.last_error = "Braspress: CEPs do portal não correspondem à rota solicitada"
+                return None
+
+            await page.evaluate("""() => {
+                const consignado = document.getElementById('cnpjConsignado');
+                if (consignado && !consignado.getClientRects().length) {
+                    consignado.required = false;
+                }
+            }""")
             await page.locator("#btnCalcular").click()
             # Polling robusto: aguardar resultado aparecer em qualquer bloco da página.
             # Alguns cenários retornam tabela fora de #step4Result.

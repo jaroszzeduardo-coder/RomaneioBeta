@@ -208,6 +208,12 @@ class _PaginaRecaptcha:
     async def wait_for_timeout(self, _ms):
         self.esperas += 1
 
+    async def wait_for_function(self, _script, **_kwargs):
+        if self.ancora.cliques and self.ancora.token_depois:
+            self.token = "t" * 40
+            return object()
+        raise eucatur_mod.PlaywrightTimeoutError("timeout")
+
 
 def test_recaptcha_ausente_segue_o_login():
     provider = _provider()
@@ -253,3 +259,116 @@ def test_recaptcha_sem_token_falha_sozinho(monkeypatch):
     monkeypatch.setattr(provider._page, "wait_for_timeout", instant_sleep)
 
     assert asyncio.run(provider._aguardar_recaptcha()) is False
+
+
+def test_recaptcha_pos_login_tem_erro_explicito(monkeypatch):
+    provider = _provider()
+    class Field:
+        async def wait_for(self, **kwargs):
+            pass
+        async def fill(self, value):
+            pass
+        async def click(self):
+            pass
+        async def count(self):
+            return 1
+    class Page:
+        url = EucaturProvider.LOGIN_URL
+        def locator(self, selector):
+            return Field()
+        async def goto(self, *args, **kwargs):
+            pass
+    provider._page = Page()
+    async def true_challenge():
+        pass
+    async def pre_token(*args, **kwargs):
+        return kwargs.get("timeout_s") is None
+    async def no_redirect():
+        return False
+    monkeypatch.setattr(provider, "_garantir_sem_desafio", true_challenge)
+    monkeypatch.setattr(provider, "_aguardar_recaptcha", pre_token)
+    monkeypatch.setattr(provider, "_aguardar_recaptcha_usuario", no_redirect)
+    async def captcha_event():
+        return "captcha"
+    monkeypatch.setattr(provider, "_ancora_recaptcha", no_redirect)
+    monkeypatch.setattr(provider, "_aguardar_evento_login", captcha_event)
+    with pytest.raises(RuntimeError, match="reCAPTCHA exige confirmação"):
+        asyncio.run(provider._login())
+    assert "reCAPTCHA exige confirmação" in provider.last_error
+
+
+def test_recaptcha_usuario_permite_continuar_e_oculta_chrome(monkeypatch):
+    provider = _provider()
+    posicoes = []
+
+    class Page:
+        async def evaluate(self, script):
+            return None
+
+        async def wait_for_timeout(self, ms):
+            pass
+
+        async def wait_for_function(self, script, **kwargs):
+            return object()
+
+    async def posicionar(_page, **kwargs):
+        posicoes.append(kwargs)
+        return True
+
+    tokens = iter(["", "token" * 10])
+
+    async def token():
+        return next(tokens)
+
+    provider._page = Page()
+    monkeypatch.setattr(
+        "fretio.providers._win_taskbar.posicionar_janela_por_pagina", posicionar
+    )
+    monkeypatch.setattr(provider, "_token_recaptcha", token)
+
+    assert asyncio.run(provider._aguardar_recaptcha_usuario()) is True
+    assert posicoes[0]["bring_to_front"] is True
+    assert posicoes[-1]["left"] < 0
+
+
+def test_valor_da_mercadoria_nao_vira_preco_do_frete():
+    provider = _provider()
+
+    class Page:
+        async def evaluate(self, script):
+            if "typeof sim" in script:
+                return True
+            if "document.querySelectorAll('input')" in script:
+                return {"vlr_merc": "100,00", "prazo": "03/12/26", "vlr_frete": "", "nro_cotacao": ""}
+            return None
+
+        async def wait_for_function(self, script, **kwargs):
+            await asyncio.sleep(1)
+
+    resposta = asyncio.Event()
+    resposta.set()
+    result = asyncio.run(provider._submeter_e_extrair_inner(Page(), [], resposta))
+    assert result is None
+    assert "não retornou valor de frete" in provider.last_error
+
+
+def test_rejeicao_do_portal_aparece_sem_esperar_preco():
+    provider = _provider()
+
+    class Page:
+        async def evaluate(self, script):
+            if "typeof sim" in script:
+                return True
+            if "document.querySelectorAll('input')" in script:
+                return {"vlr_frete": "", "vlr_merc": "100,00"}
+            return None
+
+        async def wait_for_function(self, script, **kwargs):
+            await asyncio.sleep(1)
+
+    resposta = asyncio.Event()
+    resposta.set()
+    xml = "<simula><mensagem>CNPJ do pagador deve ser diferente do CNPJ do remetente para frete CIF.</mensagem></simula>"
+    result = asyncio.run(provider._submeter_e_extrair_inner(Page(), [xml], resposta))
+    assert result is None
+    assert "deve ser diferente" in provider.last_error

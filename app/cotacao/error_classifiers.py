@@ -113,6 +113,22 @@ def _is_expected_transient_failure_str(detail: str) -> bool:
     return any(p in d for p in _TRANSIENT_PATTERNS)
 
 
+def should_retry_quote_failure(detail: str, duration_ms: int | None) -> bool:
+    """Evita repetir uma tentativa longa ou um bloqueio que exige ação no portal."""
+    if duration_ms is not None and duration_ms >= 30_000:
+        return False
+    text = str(detail or "").lower()
+    return not any(
+        token in text
+        for token in (
+            "recaptcha", "captcha", "valor do frete não encontrado",
+            "valor de frete não encontrado", "valor de frete nao encontrado",
+            "portal não retornou resultado", "portal nao retornou resultado",
+            "portal não confirmou o login", "portal nao confirmou o login",
+        )
+    )
+
+
 # Falhas de pré-login que são operacionais (credenciais do cliente, portal não
 # liberou acesso, rede/portal lentos) e NÃO devem virar issue no servidor. O
 # pré-login é proativo/best-effort: se o problema for real (ex.: portal mudou o
