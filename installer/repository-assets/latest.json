@@ -1,12 +1,5 @@
 {
-  "release_repo_aliases": "jaroszzeduardo-coder/RomaneioBeta",
   "skipped_repo_assets": [],
-  "repo_asset_max_bytes": 99614720,
-  "committed_repo_assets": [
-    "Fretio-Setup-latest.exe",
-    "Fretio-Update-latest.zip",
-    "Romaneio.exe"
-  ],
   "release_repo": "jaroszzeduardo-coder/RomaneioBeta",
   "release_assets": [
     "Fretio-Setup-latest.exe",
@@ -14,5 +7,12 @@
     "Fretio-Update-latest.zip.sig",
     "Romaneio.exe"
   ],
-  "version": "2.75"
+  "repo_asset_max_bytes": 99614720,
+  "release_repo_aliases": "jaroszzeduardo-coder/RomaneioBeta",
+  "version": "2.76",
+  "committed_repo_assets": [
+    "Fretio-Setup-latest.exe",
+    "Fretio-Update-latest.zip",
+    "Romaneio.exe"
+  ]
 }
