@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.76 - 2026-12-02
+
+- BRASPRESS: melhora a inicialização do navegador, a confirmação do login e a espera pelo formulário de cotação.
+- TRANSPORTADORAS: desativa a oferta de salvar senhas nos navegadores abertos pelo aplicativo.
+
 ## 2.74 - 2026-11-26
 
 - EUCATUR: o reCAPTCHA da tela de login do TMS é marcado pelo próprio programa no Chrome real, e a cotação segue sem alguém precisar clicar.

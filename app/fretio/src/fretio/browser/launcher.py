@@ -1,8 +1,10 @@
 import asyncio
+import json
 import shutil
 import socket
 import subprocess
 import tempfile
+from pathlib import Path
 
 from playwright.async_api import async_playwright
 
@@ -16,6 +18,16 @@ from fretio.browser.process_guard import (
 from fretio.logging_conf import get_logger
 
 _logger = get_logger(__name__)
+
+
+def _desativar_salvar_senhas(profile_dir: str) -> None:
+    default_dir = Path(profile_dir) / "Default"
+    default_dir.mkdir(parents=True, exist_ok=True)
+    preferences = {
+        "credentials_enable_service": False,
+        "profile": {"password_manager_enabled": False},
+    }
+    (default_dir / "Preferences").write_text(json.dumps(preferences), encoding="utf-8")
 
 
 class _ChromeBrowser:
@@ -113,6 +125,7 @@ def launch_human_chrome(url: str, *, offscreen: bool = False):
     chrome_path = find_chrome()
     port = _find_free_port()
     profile_dir = tempfile.mkdtemp(prefix="fretio_braspress_")
+    _desativar_salvar_senhas(profile_dir)
     # Sem --do-not-de-elevate o Chrome deste processo reabre o Chrome do
     # usuário, descarta o perfil novo e a porta de depuração nunca sobe.
     # O job do app também fica de fora: ele quebra o sandbox e o visto volta vermelho.
@@ -157,6 +170,7 @@ async def launch_browser_resilient(playwright=None, *, headless: bool = True, ar
         proc = None
 
         try:
+            _desativar_salvar_senhas(profile_dir)
             pw = await async_playwright().start() if manage_pw else playwright
 
             launch_args = [
