@@ -208,7 +208,7 @@ Factory:
 
 Providers registrados:
 
-- `braspress` -> `fretio.providers.braspress_playwright.BraspressPlaywrightProvider`
+- `braspress` -> `fretio.providers.braspress_playwright.BraspressPlaywrightProvider`; a inicialização do navegador é serializada com o pré-login e o fluxo aguarda o formulário de cotação.
 - `trd` -> `fretio.providers.trd.TRDProvider`
 - `agex` -> `fretio.providers.agex.AGEXProvider`
 - `eucatur` -> `fretio.providers.eucatur.EucaturProvider`

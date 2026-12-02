@@ -119,6 +119,63 @@ def test_novo_login_nao_herda_envio_do_captcha_anterior():
     asyncio.run(run())
 
 
+def test_pre_login_informa_falha_e_permite_nova_tentativa():
+    async def run():
+        provider = _provider(FakePage())
+        async def init():
+            pass
+        tentativas = iter([False, True])
+        async def login():
+            return next(tentativas)
+        provider._init_browser = init
+        provider._login = login
+        assert await provider.pre_login() is False
+        assert await provider.pre_login() is True
+    asyncio.run(run())
+
+
+def test_inicializacao_concorrente_do_browser_e_serializada():
+    async def run():
+        provider = _provider(FakePage())
+        ativo = 0
+        pico = 0
+        async def init_locked():
+            nonlocal ativo, pico
+            ativo += 1
+            pico = max(pico, ativo)
+            await asyncio.sleep(0.01)
+            ativo -= 1
+        provider._init_browser_locked = init_locked
+        await asyncio.gather(provider._init_browser(), provider._init_browser())
+        assert pico == 1
+    asyncio.run(run())
+
+
+def test_turnstile_repete_clique_se_botao_ainda_nao_estiver_pronto(monkeypatch):
+    import fretio.providers.braspress_playwright as braspress_mod
+    import fretio.browser.cdp_raw as cdp_raw
+
+    provider = _provider(FakePage())
+    provider._debug_port = 9
+    provider._TURNSTILE_AUTO_CHROME_S = 4
+    attempts = []
+    async def fake_eval(_port, expression, host_hint=""):
+        if "Acessar" in expression:
+            attempts.append(1)
+            return len(attempts) > 1
+        return True
+    async def instant(*_args):
+        pass
+    monkeypatch.setattr(braspress_mod.asyncio, "sleep", instant)
+    monkeypatch.setattr(cdp_raw, "cdp_eval", fake_eval)
+    monkeypatch.setattr(cdp_raw, "list_debug_targets", lambda _port: [{
+        "type": "page", "url": "https://www.braspress.com.br/w/cliente/view",
+        "title": "Fretio CAPTCHA_OK",
+    }])
+    assert asyncio.run(provider._aguardar_captcha_automatico()) is True
+    assert len(attempts) == 2
+
+
 def test_login_com_token_automatico_nao_abre_janela():
     async def run():
         page = FakePage()
@@ -273,7 +330,7 @@ def test_abrir_pagina_cotacao_aguarda_formulario():
     assert page.calls[1][2] == {"timeout": 60000}
 
 
-def test_chrome_do_turnstile_abre_fora_da_tela(monkeypatch):
+def test_chrome_do_turnstile_abre_fora_da_tela(monkeypatch, tmp_path):
     import fretio.browser.launcher as launcher
 
     captured = {}
@@ -288,7 +345,7 @@ def test_chrome_do_turnstile_abre_fora_da_tela(monkeypatch):
 
     monkeypatch.setattr(launcher, "find_chrome", lambda: r"C:\Chrome\chrome.exe")
     monkeypatch.setattr(launcher, "_find_free_port", lambda: 9)
-    monkeypatch.setattr(launcher.tempfile, "mkdtemp", lambda prefix="": r"C:\perfil")
+    monkeypatch.setattr(launcher.tempfile, "mkdtemp", lambda prefix="": str(tmp_path / "perfil"))
     monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(launcher, "browser_shutdown_requested", lambda: False)
 
@@ -301,3 +358,7 @@ def test_chrome_do_turnstile_abre_fora_da_tela(monkeypatch):
     assert "--headless" not in joined
     assert "--enable-automation" not in joined
     assert args[-1] == "https://www.braspress.com.br/w/cliente/view"
+    import json
+    prefs = json.loads((tmp_path / "perfil" / "Default" / "Preferences").read_text())
+    assert prefs["credentials_enable_service"] is False
+    assert prefs["profile"]["password_manager_enabled"] is False

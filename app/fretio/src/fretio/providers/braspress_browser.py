@@ -38,6 +38,10 @@ class BraspressBrowserMixin:
         return bool(self.headless) and not bool(getattr(self, "_captcha_visivel", False))
 
     async def _init_browser(self):
+        async with self._browser_init_lock:
+            await self._init_browser_locked()
+
+    async def _init_browser_locked(self):
         if self._browser:
             if self._browser.is_connected():
                 return
@@ -151,7 +155,7 @@ class BraspressBrowserMixin:
     async def pre_login(self):
         """Inicializa browser e faz login antecipadamente."""
         await self._init_browser()
-        await self._login()
+        return await self._login()
 
     async def cleanup(self):
         """Fecha o browser."""

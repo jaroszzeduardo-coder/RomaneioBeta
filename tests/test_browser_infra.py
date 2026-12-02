@@ -175,6 +175,10 @@ def test_launch_browser_resilient_connects_via_cdp_without_opening_real_chrome(m
     assert "--window-position=-3000,-3000" in launch_args
     assert launch_args.count("--disable-gpu") == 1
     assert "--custom-flag=1" in launch_args
+    import json
+    prefs = json.loads((tmp_path / "profile" / "Default" / "Preferences").read_text())
+    assert prefs["credentials_enable_service"] is False
+    assert prefs["profile"]["password_manager_enabled"] is False
     assert registered == [(456, "launch_browser_resilient")]
     assert killed == []
 

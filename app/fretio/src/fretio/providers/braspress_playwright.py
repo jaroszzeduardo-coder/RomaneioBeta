@@ -47,6 +47,7 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
         self._captcha_visivel = False
         self._janela_captcha_aberta = False
         self._login_lock = asyncio.Lock()
+        self._browser_init_lock = asyncio.Lock()
         self._passo_atual = "inicio"
 
     @staticmethod
@@ -339,7 +340,7 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
             if "LOGADO" in title:
                 return True
             if "CAPTCHA_OK" in title and not clicou:
-                await cdp_eval(
+                enviado = await cdp_eval(
                     port,
                     """(() => {
                         const b = document.querySelector('input[type="submit"][value="Acessar"]');
@@ -349,8 +350,9 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
                     })()""",
                     host_hint=hint,
                 )
-                clicou = True
-                logger.info("[Braspress] Captcha concluído, entrando no portal")
+                clicou = enviado is True
+                if clicou:
+                    logger.info("[Braspress] Captcha concluído, entrando no portal")
             if clicou:
                 logged = await cdp_eval(
                     port,
@@ -649,13 +651,11 @@ class BraspressPlaywrightProvider(BraspressBrowserMixin, ProviderBase):
 
             # Aguarda formulário ficar interativo antes de preencher
             try:
-                await page.locator("#btnCalcular").wait_for(state="visible", timeout=10000)
+                await page.locator("#btnCalcular").wait_for(state="visible", timeout=60000)
             except Exception:
-                logger.warning("[Braspress] Formulário não visível, aguardando networkidle...")
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=5000)
-                except Exception:
-                    pass
+                self.last_error = "Braspress: formulário de cotação não ficou disponível após o login"
+                logger.error("[Braspress] %s", self.last_error)
+                return None
 
             await self._preparar_js_cotacao(page)
 
